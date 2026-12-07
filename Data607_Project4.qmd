@@ -1,7 +1,7 @@
 ---
 title: "Email Spam Classification Using Machine Learning"
 author: "Ozge Gundogan"
-date: 2026-11-19
+date: 2026-12-01
 format: html
 editor: visual
 ---
@@ -27,3 +27,615 @@ After cleaning the data, I will divide it into training and testing sets. I plan
 # 3. Anticipated Challenges
 
 One challenge is cleaning the email text. The original emails contain headers, HTML tags, URLs, and other information that may not be useful for classification. Removing these elements is important to prepare the data for analysis. Another challenge is selecting useful words for the classification model. Some words appear many times in a single email but are not common across different emails. To address this, I will use document frequency to select words that appear in multiple emails.
+
+# 4. Code Base
+
+## 4.1 Load Required Libraries
+
+I will load the R packages needed for this project. The tidyverse package will help me organize and analyze the data.
+
+```{r}
+library(tidyverse)
+library(tidytext)
+library(Matrix)
+library(naivebayes)
+```
+
+## 4.2 Data Collection
+
+### 4.2.1 Download the Email Datasets
+
+I will download two email datasets from the SpamAssassin Public Corpus. The first dataset contains normal emails (ham), and the second contains spam emails. I will use these datasets to train and test my classification model.
+
+```{r}
+ham_url <- "https://spamassassin.apache.org/old/publiccorpus/20030228_easy_ham.tar.bz2"
+spam_url <- "https://spamassassin.apache.org/old/publiccorpus/20030228_spam.tar.bz2"
+
+data_dir <- "email_data"
+dir.create(data_dir, showWarnings = FALSE)
+
+download.file(
+  ham_url,
+  file.path(data_dir, "ham.tar.bz2"),
+  mode = "wb"
+)
+
+download.file(
+  spam_url,
+  file.path(data_dir, "spam.tar.bz2"),
+  mode = "wb"
+)
+```
+
+### 4.2.2 Extract the Downloaded Files
+
+The downloaded files are compressed. I will extract them to access the individual email messages.
+
+```{r}
+untar(
+  file.path(data_dir, "ham.tar.bz2"),
+  exdir = data_dir
+)
+
+untar(
+  file.path(data_dir, "spam.tar.bz2"),
+  exdir = data_dir
+)
+
+list.files(data_dir)
+```
+
+### 4.2.3 Read Email Files into R
+
+I will read the email files from both folders and combine them into one dataset. I will exclude the cmds files because they do not contain actual email messages. Each email will have a label showing whether it is spam or ham.
+
+```{r}
+ham_files <- list.files(
+  "email_data/easy_ham",
+  full.names = TRUE
+)
+
+spam_files <- list.files(
+  "email_data/spam",
+  full.names = TRUE
+)
+
+ham_files <- ham_files[basename(ham_files) != "cmds"]
+spam_files <- spam_files[basename(spam_files) != "cmds"]
+
+read_email <- function(file) {
+  paste(
+    readLines(file, warn = FALSE, encoding = "latin1"),
+    collapse = " "
+  )
+}
+
+ham_data <- tibble(
+  text = map_chr(ham_files, read_email),
+  label = "ham"
+)
+
+spam_data <- tibble(
+  text = map_chr(spam_files, read_email),
+  label = "spam"
+)
+
+email_data <- bind_rows(ham_data, spam_data)
+
+glimpse(email_data)
+```
+
+I also excluded the cmds files from both folders because they are not actual emails. After removing these files, the dataset contains 3,000 emails and two columns: text and label.
+
+### 4.2.4 Check the Number of Emails
+
+I will count the number of emails in each category to understand the distribution of spam and ham messages.
+
+```{r}
+email_data %>%
+  count(label)
+```
+
+The dataset contains 3,000 emails. There are 2,500 ham emails and 500 spam emails. Most emails are ham, so the dataset is imbalanced. This difference may affect the classification model.
+
+## 4.3 Data Exploration
+
+### 4.3.1 Visualize Email Distribution
+
+I will create a bar chart to compare the number of spam and ham emails. This will help me understand the distribution of the two categories.
+
+```{r}
+email_data %>%
+  count(label) %>%
+  ggplot(aes(x = label, y = n, fill = label)) +
+  geom_col() +
+  geom_text(aes(label = n), vjust = -0.5) +
+  labs(
+    title = "Distribution of Spam and Ham Emails",
+    x = "Email Category",
+    y = "Number of Emails"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+### 4.3.2 Analyze Email Length
+
+I will calculate the length of each email using the number of characters. Then, I will compare the average email length for spam and ham messages.
+
+```{r}
+email_data <- email_data %>%
+  mutate(email_length = nchar(text))
+
+email_data %>%
+  group_by(label) %>%
+  summarise(
+    total_emails = n(),
+    average_length = mean(email_length),
+    median_length = median(email_length)
+  )
+```
+
+Spam emails are longer than ham emails on average. The average length of spam emails is approximately 7,103 characters, compared to 3,441 characters for ham emails. The median length is also higher for spam emails. The large difference between the average and median lengths of spam emails suggests that some spam emails may be much longer than others.
+
+### 4.3.3 Visualize Email Length
+
+I will use a boxplot with a logarithmic scale to compare email lengths between spam and ham messages. Since some emails are extremely long, the logarithmic scale will make the distribution easier to interpret while keeping the outliers in the visualization.
+
+```{r}
+ggplot(
+  email_data,
+  aes(x = label, y = email_length, fill = label)
+) +
+  geom_boxplot() +
+  scale_y_log10() +
+  labs(
+    title = "Email Length by Category (Log Scale)",
+    x = "Email Category",
+    y = "Number of Characters (Log Scale)"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+The logarithmic scale makes the differences between spam and ham emails easier to see. Spam emails have a higher median length and a wider interquartile range than ham emails. Both categories contain some very long emails. These results suggest that email length may be useful for spam classification.
+
+## 4.4 Text Preprocessing
+
+### 4.4.1 Extract Email Body
+
+I will separate the main email headers from the email body. This will help me focus on the message content, although some quoted email headers may still remain in the text.
+
+```{r}
+extract_body <- function(file) {
+  
+  lines <- readLines(
+    file,
+    warn = FALSE,
+    encoding = "latin1"
+  )
+  
+  separator <- which(trimws(lines) == "")[1]
+  
+  if (is.na(separator)) {
+    return(paste(lines, collapse = " "))
+  }
+  
+  body <- lines[(separator + 1):length(lines)]
+  
+  paste(body, collapse = " ")
+}
+
+ham_bodies <- tibble(
+  text = map_chr(ham_files, extract_body),
+  label = "ham"
+)
+
+spam_bodies <- tibble(
+  text = map_chr(spam_files, extract_body),
+  label = "spam"
+)
+
+email_clean <- bind_rows(
+  ham_bodies,
+  spam_bodies
+)
+
+glimpse(email_clean)
+```
+
+### 4.4.2 Check Email Body Content
+
+I will examine the first email to check whether the message body was extracted correctly.
+
+```{r}
+cat(substr(email_clean$text[1], 1, 1000))
+```
+
+### 4.4.3 Clean Email Text
+
+I will clean the email text by removing HTML tags, HTML entities, URLs, email addresses, numbers, punctuation, and special characters. I will also convert all letters to lowercase and remove extra spaces to prepare the text for tokenization and further analysis.
+
+```{r}
+email_clean <- email_clean %>%
+  mutate(
+    text = str_replace_all(text, "<[^>]+>", " "),
+    text = str_to_lower(text),
+    text = str_replace_all(text, "https?://\\S+|www\\.\\S+", " "),
+    text = str_replace_all(
+      text,
+      "\\b[[:alnum:]._%+-]+@[[:alnum:].-]+\\.[a-z]{2,}\\b",
+      " "
+    ),
+    text = str_replace_all(text, "[^a-z[:space:]]", " "),
+    text = str_replace_all(
+      text, "\\b(nbsp|amp|quot|lt|gt)\\b", " "
+    ),
+    text = str_squish(text)
+  )
+
+cat(substr(email_clean$text[1], 1, 500))
+```
+
+### 4.4.4 Tokenization and Stop Words Removal
+
+I will split the email text into individual words using the unnest_tokens() function. Then, I will remove common English words, such as "the", "and", and "is", because they usually do not provide useful information for classification.
+
+```{r}
+email_tokens <- email_clean %>%
+  mutate(email_id = row_number()) %>%
+  unnest_tokens(word, text) %>%
+  anti_join(stop_words, by = "word")
+
+head(email_tokens, 10)
+```
+
+### 4.4.5 Most Common Words in Spam and Ham Emails
+
+I will identify the 10 most common words in spam and ham emails. This will help me understand the differences between the two categories and identify words that may be useful for classification.
+
+```{r}
+top_words <- email_tokens %>%
+  count(label, word, sort = TRUE) %>%
+  group_by(label) %>%
+  slice_max(n, n = 10, with_ties = FALSE) %>%
+  arrange(label, desc(n)) %>%
+  ungroup()
+
+print(top_words, n = 20)
+```
+
+The results show that the most common words differ between spam and ham emails. Ham emails frequently contain words such as "list", "people", "time", and "wrote". In spam emails, words such as "free", "money", "email", and "click" are more common. These differences suggest that certain words may be useful for distinguishing spam emails from ham emails.
+
+### 4.4.6 Calculate Document Frequency
+
+I will calculate document frequency to identify how many different emails contain each word. Instead of counting repeated words within the same email, I will count each word only once per email. This will help me identify words that are common across different spam and ham emails.
+
+```{r}
+top_document_words <- email_tokens %>%
+  distinct(label, email_id, word) %>%
+  count(label, word, name = "document_frequency") %>%
+  group_by(label) %>%
+  slice_max(
+    document_frequency,
+    n = 10,
+    with_ties = FALSE
+  ) %>%
+  arrange(label, desc(document_frequency)) %>%
+  ungroup()
+
+print(top_document_words, n = 20)
+```
+
+The results show that "list" is the most common word in ham emails, appearing in 935 different emails. Other common words include "date", "wrote", and "mailing". In spam emails, "click" is the most common word, appearing in 243 different emails, followed by "free" in 223 emails. These results suggest that words such as "click" and "free" may be useful for identifying spam emails.
+
+### 4.4.7 Visualize Most Common Words by Document Frequency
+
+Since the dataset contains different numbers of spam and ham emails, I will calculate the percentage of emails containing each word. This will allow me to compare word frequencies between the two categories more fairly.
+
+```{r}
+top_document_words <- top_document_words %>%
+  mutate(
+    total_emails = if_else(label == "ham", 2500, 500),
+    percentage = round(document_frequency / total_emails * 100, 1)
+  )
+
+ggplot(
+  top_document_words,
+  aes(
+    x = reorder_within(word, percentage, label),
+    y = percentage,
+    fill = label
+  )
+) +
+  geom_col() +
+  geom_text(
+    aes(label = paste0(percentage, "%")),
+    hjust = -0.2,
+    size = 3.5
+  ) +
+  facet_wrap(~label, scales = "free_y") +
+  scale_x_reordered() +
+  coord_flip() +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.25))) +
+  labs(
+    title = "Top 10 Words by Email Percentage",
+    x = "Words",
+    y = "Percentage of Emails (%)"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+The bar charts show that "list" appears in 37.4% of ham emails, followed by "date" at 31.5% and "wrote" at 30.8%. In spam emails, "click" appears in 48.6% of emails, followed by "free" at 44.6%. These results suggest that the presence of certain words may help distinguish spam emails from ham emails.
+
+## 4.5 Model Training - Naive Bayes Classification
+
+### 4.5.1 Split Data into Training and Testing Sets
+
+I will divide the cleaned email dataset into training and testing sets. I will use 80% of the emails to train the model and the remaining 20% to evaluate its performance. I will use stratified sampling to maintain the proportion of spam and ham emails in both sets.
+
+```{r}
+set.seed(123)
+
+train_ids <- email_clean %>%
+  mutate(email_id = row_number()) %>%
+  group_by(label) %>%
+  slice_sample(prop = 0.8) %>%
+  pull(email_id)
+
+train_data <- email_clean %>%
+  mutate(email_id = row_number()) %>%
+  filter(email_id %in% train_ids)
+
+test_data <- email_clean %>%
+  mutate(email_id = row_number()) %>%
+  filter(!email_id %in% train_ids)
+
+cat("Training emails:", nrow(train_data), "\n")
+cat("Testing emails:", nrow(test_data), "\n")
+
+table(train_data$label)
+table(test_data$label)
+```
+
+The dataset was successfully divided into 2,400 training emails and 600 testing emails. The training set contains 2,000 ham emails and 400 spam emails, while the testing set contains 500 ham emails and 100 spam emails. Stratified sampling preserved the original class distribution in both datasets.
+
+### 4.5.2 Create a Vocabulary from Training Data
+
+I will create a vocabulary using only the training dataset. First, I will tokenize the training emails and remove stop words. Then, I will calculate the document frequency of each word and keep only words that appear in at least five different training emails. This will help reduce the number of features and remove rare words.
+
+```{r}
+train_tokens <- train_data %>%
+  unnest_tokens(word, text) %>%
+  anti_join(stop_words, by = "word") %>%
+  distinct(email_id, word)
+
+word_frequency <- train_tokens %>%
+  count(word, name = "document_frequency")
+
+vocabulary <- word_frequency %>%
+  filter(document_frequency >= 5) %>%
+  pull(word)
+
+length(vocabulary)
+```
+
+The final vocabulary contains 6,609 unique words. Each word appears in at least five different training emails. These words will be used as features to train the Naive Bayes classification model.
+
+### 4.5.3 Create Training and Testing Document-Term Matrices
+
+I will create document-term matrices for both the training and testing datasets using the vocabulary created from the training data. Each row will represent an email, and each column will represent a word. A value of 1 indicates that the word is present in the email, while a value of 0 indicates that it is absent.
+
+```{r}
+create_dtm <- function(data, vocabulary) {
+  
+  tokens <- data %>%
+    unnest_tokens(word, text) %>%
+    anti_join(stop_words, by = "word") %>%
+    distinct(email_id, word) %>%
+    filter(word %in% vocabulary)
+  
+  sparseMatrix(
+    i = match(tokens$email_id, data$email_id),
+    j = match(tokens$word, vocabulary),
+    x = rep(1, nrow(tokens)),
+    dims = c(nrow(data), length(vocabulary)),
+    dimnames = list(
+      as.character(data$email_id),
+      vocabulary
+    )
+  )
+}
+
+train_dtm <- create_dtm(train_data, vocabulary)
+test_dtm <- create_dtm(test_data, vocabulary)
+
+dim(train_dtm)
+dim(test_dtm)
+```
+
+The training document-term matrix contains 2,400 rows and 6,609 columns, while the testing document-term matrix contains 600 rows and 6,609 columns. Both matrices use the same vocabulary, ensuring that the training and testing datasets have the same features.
+
+### 4.5.4 Train the Naive Bayes Classifier
+
+I will train a Bernoulli Naive Bayes model using the training dataset. Since the document-term matrix contains binary values, this model will classify emails based on the presence or absence of words. I will also use Laplace smoothing to avoid zero probabilities.
+
+```{r}
+train_df <- as.data.frame(as.matrix(train_dtm))
+
+train_df[] <- lapply(
+  train_df,
+  function(x) factor(x, levels = c(0, 1))
+)
+
+train_labels <- factor(
+  train_data$label,
+  levels = c("ham", "spam")
+)
+
+nb_model <- naive_bayes(
+  x = train_df,
+  y = train_labels,
+  laplace = 1
+)
+
+nb_model$prior
+```
+
+The Bernoulli Naive Bayes model was successfully trained using the training dataset. The prior probabilities are 83.33% for ham emails and 16.67% for spam emails. These probabilities reflect the class distribution in the training dataset.
+
+### 4.5.5 Predict Spam and Ham Emails
+
+I will use the trained Naive Bayes model to predict the labels of the emails in the testing dataset. I will then compare the predicted labels with the actual labels to evaluate the model's classification performance.
+
+```{r}
+test_df <- as.data.frame(as.matrix(test_dtm))
+
+test_df[] <- lapply(
+  test_df,
+  function(x) factor(x, levels = c(0, 1))
+)
+
+predictions <- predict(
+  nb_model,
+  newdata = test_df,
+  type = "class"
+)
+
+prediction_results <- tibble(
+  actual = test_data$label,
+  predicted = as.character(predictions)
+)
+
+head(prediction_results, 10)
+```
+
+The first 10 prediction results show that the model correctly classified nine ham emails, while one ham email was incorrectly classified as spam. To evaluate the overall performance of the model, I will examine the prediction results for all 600 testing emails.
+
+### 4.5.6 Confusion Matrix and Model Accuracy
+
+I will create a confusion matrix to compare the actual and predicted email labels. I will also calculate the accuracy of the model to determine the percentage of correctly classified emails in the testing dataset.
+
+```{r}
+confusion_matrix <- table(
+  Actual = prediction_results$actual,
+  Predicted = prediction_results$predicted
+)
+
+confusion_matrix
+
+accuracy <- mean(
+  prediction_results$actual == prediction_results$predicted
+)
+
+cat("Model Accuracy:", round(accuracy * 100, 2), "%\n")
+```
+
+The confusion matrix shows that the model correctly classified 485 ham emails and 74 spam emails. However, 15 ham emails were incorrectly classified as spam, and 26 spam emails were incorrectly classified as ham. Overall, the model correctly classified 559 out of 600 testing emails, achieving an accuracy of 93.17%.
+
+### 4.5.7 Calculate Precision, Recall, and F1-Score
+
+Since the dataset contains more ham emails than spam emails, accuracy alone may not be sufficient to evaluate the model. Therefore, I will also calculate precision, recall, F1-score, and specificity to better understand the classification performance.
+
+```{r}
+TP <- confusion_matrix["spam", "spam"]
+TN <- confusion_matrix["ham", "ham"]
+FP <- confusion_matrix["ham", "spam"]
+FN <- confusion_matrix["spam", "ham"]
+
+precision <- TP / (TP + FP)
+
+recall <- TP / (TP + FN)
+
+f1_score <- 2 * (precision * recall) /
+  (precision + recall)
+
+specificity <- TN / (TN + FP)
+
+model_metrics <- tibble(
+  Metric = c(
+    "Accuracy",
+    "Precision",
+    "Recall",
+    "F1-Score",
+    "Specificity"
+  ),
+  Percentage = round(
+    c(accuracy, precision, recall, f1_score, specificity) * 100,
+    2
+  )
+)
+
+print(model_metrics)
+```
+
+The Naive Bayes model achieved an accuracy of 93.17%. The precision of 83.15% indicates that most emails predicted as spam were actually spam. The recall of 74% shows that the model correctly identified 74% of all actual spam emails. The F1-score of 78.31% represents the balance between precision and recall. The specificity of 97% indicates that the model correctly identified most ham emails. Overall, the model performed well, but its ability to detect spam emails could be improved.
+
+### 4.5.8 Visualize Model Performance
+
+I will create a bar chart to visualize the accuracy, precision, recall, F1-score, and specificity of the Naive Bayes model. This visualization will help compare the different performance metrics and identify the strengths and weaknesses of the model.
+
+```{r}
+ggplot(model_metrics, aes(x = Metric, y = Percentage, fill = Metric)) +
+  geom_col() +
+  geom_text(
+    aes(label = paste0(round(Percentage, 2), "%")),
+    vjust = -0.5,
+    size = 3.5
+  ) +
+  scale_y_continuous(limits = c(0, 110)) +
+  labs(
+    title = "Naive Bayes Model Performance",
+    x = "Performance Metrics",
+    y = "Percentage (%)"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+The bar chart shows that specificity is the highest performance metric at 97%, followed by accuracy at 93.17%. Recall is the lowest metric at 74%, indicating that the model misses some spam emails. Although the model performs well overall, improving spam detection remains an important area for future work.
+
+## 4.6 Model Evaluation and Discussion
+
+### 4.6.1 Model Performance
+
+Since 83.33% of the testing emails are ham, a baseline model that classifies every email as ham would achieve an accuracy of 83.33%. The Naive Bayes model achieved an accuracy of 93.17%, outperforming the baseline by approximately 9.83 percentage points.
+
+However, the model was more successful at identifying ham emails than spam emails. Improving spam detection remains an important area for future work.
+
+### 4.6.2 False Positives and False Negatives
+
+The confusion matrix showed 15 false positives and 26 false negatives.
+
+A false positive happens when a normal email is classified as spam. This can be a problem because users may miss important emails.
+
+A false negative happens when a spam email is classified as ham. This means that unwanted emails may reach the user's inbox.
+
+In this project, the model made more false negative errors than false positive errors. Improving recall could help the model detect more spam emails.
+
+### 4.6.3 Limitations
+
+One limitation of this project is the imbalance between ham and spam emails. The dataset contains 2,500 ham emails and 500 spam emails, which may affect the model's performance.
+
+Another limitation is that the model uses word presence rather than word frequency. It only checks whether a word appears in an email, without considering how many times it appears.
+
+The dataset may also contain words related to its source, such as "spamassassin." These words may affect the model's predictions. Therefore, the model may perform differently on emails from other sources.
+
+Additionally, the SpamAssassin dataset contains older emails that may not represent modern spam patterns.
+
+In future work, I could use a larger and more balanced dataset, test other classification algorithms, such as Decision Tree and Random Forest, compare their results with Naive Bayes, and evaluate the model using different email datasets.
+
+# 5. Conclusion
+
+In this project, I developed an email classification system using the Bernoulli Naive Bayes algorithm and the SpamAssassin public dataset.
+
+The exploratory data analysis showed that spam emails were generally longer than ham emails. Words such as "free", "money", and "click" were identified as potentially useful features for spam detection.
+
+The model achieved an accuracy of 93.17%, outperforming the baseline accuracy of 83.33%. However, the spam recall of 74% shows that there is still room for improvement. Overall, the results demonstrate that Naive Bayes is an effective method for email classification on this dataset.
+
+# 6. Citation
+
+I used ChatGPT (GPT-6), developed by OpenAI, to help me understand some of the functions I used in this assignment and to check my work.
+
+OpenAI. (2026). ChatGPT (GPT-6) \[Large language model\]. \[<https://chatgpt.com/> Accessed December 5, 2026\].
