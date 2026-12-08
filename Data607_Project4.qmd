@@ -244,15 +244,7 @@ email_clean <- bind_rows(
 glimpse(email_clean)
 ```
 
-### 4.4.2 Check Email Body Content
-
-I will examine the first email to check whether the message body was extracted correctly.
-
-```{r}
-cat(substr(email_clean$text[1], 1, 1000))
-```
-
-### 4.4.3 Clean Email Text
+### 4.4.2 Clean Email Text
 
 I will clean the email text by removing HTML tags, HTML entities, URLs, email addresses, numbers, punctuation, and special characters. I will also convert all letters to lowercase and remove extra spaces to prepare the text for tokenization and further analysis.
 
@@ -277,7 +269,7 @@ email_clean <- email_clean %>%
 cat(substr(email_clean$text[1], 1, 500))
 ```
 
-### 4.4.4 Tokenization and Stop Words Removal
+### 4.4.3 Tokenization and Stop Words Removal
 
 I will split the email text into individual words using the unnest_tokens() function. Then, I will remove common English words, such as "the", "and", and "is", because they usually do not provide useful information for classification.
 
@@ -290,7 +282,7 @@ email_tokens <- email_clean %>%
 head(email_tokens, 10)
 ```
 
-### 4.4.5 Most Common Words in Spam and Ham Emails
+### 4.4.4 Most Common Words in Spam and Ham Emails
 
 I will identify the 10 most common words in spam and ham emails. This will help me understand the differences between the two categories and identify words that may be useful for classification.
 
@@ -307,7 +299,7 @@ print(top_words, n = 20)
 
 The results show that the most common words differ between spam and ham emails. Ham emails frequently contain words such as "list", "people", "time", and "wrote". In spam emails, words such as "free", "money", "email", and "click" are more common. These differences suggest that certain words may be useful for distinguishing spam emails from ham emails.
 
-### 4.4.6 Calculate Document Frequency
+### 4.4.5 Calculate Document Frequency
 
 I will calculate document frequency to identify how many different emails contain each word. Instead of counting repeated words within the same email, I will count each word only once per email. This will help me identify words that are common across different spam and ham emails.
 
@@ -329,7 +321,7 @@ print(top_document_words, n = 20)
 
 The results show that "list" is the most common word in ham emails, appearing in 935 different emails. Other common words include "date", "wrote", and "mailing". In spam emails, "click" is the most common word, appearing in 243 different emails, followed by "free" in 223 emails. These results suggest that words such as "click" and "free" may be useful for identifying spam emails.
 
-### 4.4.7 Visualize Most Common Words by Document Frequency
+### 4.4.6 Visualize Most Common Words by Document Frequency
 
 Since the dataset contains different numbers of spam and ham emails, I will calculate the percentage of emails containing each word. This will allow me to compare word frequencies between the two categories more fairly.
 
